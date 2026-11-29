@@ -1,3 +1,13 @@
+
+-- ============================================================================
+-- панель
+-- ============================================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LP = Players.LocalPlayer
+
+local FARM_SRC = [=[
 --[[
     squishy_farm.lua — PS99 «Squishy Trading!» (MysteryStore) — авто-фарм плота.
 
@@ -56,14 +66,11 @@ local cfg = {
 
     petSpeed   = true,    -- держать петов у цели
     petSpread  = true,    -- по одному пету на брейкабл, а не все на один
+    petBulk    = true,    -- FireServer Breakables_JoinPetBulk {[petId]=breakableUid}
     petRange   = 150,     -- «свои» петы = ближе этого к персонажу
     petRadius  = 3,       -- радиус кольца вокруг брейкабла
 
-    station    = "blink", -- "blink" (зона + редкие прыжки на пад) | "cycle" | "pad" | "breaks" | "none"
-    restockEvery = 20,    -- как часто (сек) прыгать на пад, если стойка недозаполнена
-    restockDwell = 1.5,   -- сколько стоять на паде за один прыжок
-    stockPadSeconds = 6,  -- только для station="cycle"
-    breaksSeconds   = 6,  -- только для station="cycle"
+    station    = "zone",  -- "zone" — стоять в куче брейкаблов | "none" — не трогать персонажа
 
     craft      = true,    -- авто-склейка коробок
     craftEvery = 2,
@@ -221,7 +228,11 @@ local function watch()
 end
 
 -- ============================================================================
--- pets: по одному на брейкабл
+-- pets: по одному на брейкабл + Breakables_JoinPetBulk
+--
+-- Игра сама копит {[petEuid] = breakableUid} и шлёт это в
+-- Breakables_JoinPetBulk каждый RenderStepped (Client.PlayerPet, строка ~757).
+-- Мы делаем то же руками — сервер считает, что пет уже дошёл до цели.
 -- ============================================================================
 
 local petCache, petCacheAt = {}, 0
@@ -242,7 +253,7 @@ local function pets()
                 if root then
                     local ok, d = pcall(function() return (root.Position - hrp.Position).Magnitude end)
                     if ok and d <= cfg.petRange then
-                        out[#out + 1] = { model = m, root = root }
+                        out[#out + 1] = { model = m, root = root, id = m.Name }
                     end
                 end
             end
@@ -252,7 +263,7 @@ local function pets()
     return out
 end
 
-local petSpin = 0
+local petBulk = Network:FindFirstChild("Breakables_JoinPetBulk")
 
 local function petSpeedStep()
     if not cfg.petSpeed then return end
@@ -260,23 +271,17 @@ local function petSpeedStep()
     local ps = pets()
     if #list == 0 or #ps == 0 then return end
 
-    petSpin = petSpin + 1
-    local used = {}
+    local used, bulk = {}, {}
 
     for i, p in ipairs(ps) do
-        local idx
-        if cfg.petSpread then
-            idx = ((i - 1) % #list) + 1
-        else
-            idx = 1
-        end
+        local idx = cfg.petSpread and (((i - 1) % #list) + 1) or 1
         local target = list[idx]
         if target then
             local layer = used[idx] or 0
             used[idx] = layer + 1
 
             -- статичное кольцо 1.5..4 studs: пет сидит на брейкабле, не кружит
-            local ang = (layer * 2.399) + (i * 0.7)   -- золотое сечение, без вращения
+            local ang = (layer * 2.399) + (i * 0.7)
             local r = 1.5 + layer * 1.2
             local pos = target.pos + Vector3.new(math.cos(ang) * r, 1.5, math.sin(ang) * r)
             pcall(function()
@@ -284,7 +289,14 @@ local function petSpeedStep()
                 p.root.AssemblyLinearVelocity = Vector3.zero
                 p.root.AssemblyAngularVelocity = Vector3.zero
             end)
+
+            bulk[p.id] = target.uid
         end
+    end
+
+    if cfg.petBulk and petBulk then
+        pcall(function() petBulk:FireServer(bulk) end)
+        stats.bulkSends = (stats.bulkSends or 0) + 1
     end
 
     stats.petsLocked = #ps
@@ -294,24 +306,10 @@ local function petSpeedStep()
 end
 
 -- ============================================================================
--- stationing: пад для выкладки боксов <-> зона с брейкаблами
---
--- Выкладка боксов делается сервером, когда персонаж стоит на StockPad
--- (проверено: 10 с на паде -> booth 0 -> 10 слотов). Своего verb'а на
--- «положить бокс» в NET нет: только UnstockBox / LockBox.
+-- стоянка: персонаж просто живёт в куче брейкаблов (пад не трогаем)
 -- ============================================================================
 
-local stationState, stationAt = "idle", 0
-local blinkPhase, blinkUntil, lastRestock = "zone", 0, 0
-
-local function padPart()
-    local p = plot()
-    if not p then return nil end
-    local plots = workspace.__THINGS and workspace.__THINGS:FindFirstChild("Plots")
-    local pm = plots and plots:FindFirstChild(tostring(p.Id))
-    return pm and pm:FindFirstChild("StockPad") or nil
-end
-
+local stationState, stationAt = "zone", 0
 local zoneCache, zoneAt = nil, 0
 
 local function breakCluster()
@@ -329,54 +327,17 @@ local function breakCluster()
     return c
 end
 
-local function boothCap()
-    local ok, up = pcall(require, L.Types.MysteryStore.Upgrades)
-    if ok and type(up) == "table" and type(up.BoothBase) == "function" then
-        local ok2, n = pcall(up.BoothBase)
-        if ok2 and type(n) == "number" then return n end
-    end
-    return 12
-end
-
 local function standStep()
-    if cfg.station == "none" or not cfg.station then return end
+    if cfg.station == "none" then return end
     local hrp = char()
     if not hrp then return end
 
     local now = os.clock()
-    local want
-
-    if cfg.station == "pad" then
-        want = "pad"
-    elseif cfg.station == "breaks" then
-        want = "breaks"
-    elseif cfg.station == "cycle" then
-        local phase = (cfg.stockPadSeconds or 6) + (cfg.breaksSeconds or 6)
-        want = ((now % phase) < (cfg.stockPadSeconds or 6)) and "pad" or "breaks"
-    else
-        -- "blink": живём в зоне, на пад прыгаем только когда стойка недозаполнена
-        if blinkPhase == "pad" and now >= blinkUntil then
-            blinkPhase = "zone"
-        elseif blinkPhase == "zone" then
-            local free = boothSlots() < boothCap()
-            if free and (now - lastRestock) >= (cfg.restockEvery or 20) then
-                blinkPhase, blinkUntil, lastRestock = "pad", now + (cfg.restockDwell or 1.5), now
-            end
-        end
-        want = blinkPhase == "pad" and "pad" or "breaks"
-    end
-
-    local pos
-    if want == "pad" then
-        local pad = padPart()
-        pos = pad and (pad.Position + Vector3.new(0, 3.2, 0))
-    else
-        pos = breakCluster()
-        if pos then pos = pos + Vector3.new(0, 4, 0) end
-    end
+    local pos = breakCluster()
     if not pos then return end
+    pos = pos + Vector3.new(0, 4, 0)
 
-    stationState = want
+    stationState = "zone"
     if now - stationAt < 0.4 then return end
     if (hrp.Position - pos).Magnitude < 6 then return end
 
@@ -557,16 +518,31 @@ local function start()
 
     task.spawn(function()
         local lastBroken, lastAt = 0, os.clock()
+        local ticks = 0
         while ALIVE() do
-            task.wait(10)
+            task.wait(1)
+            ticks = ticks + 1
             local now = os.clock()
             stats.brokenPerSec = (stats.broken - lastBroken) / math.max(0.001, now - lastAt)
             lastBroken, lastAt = stats.broken, now
-            log(("#%s hits=%d (%.0f/s) broken=%d (%.1f/s) coins+%s | brk=%d pets=%d targets=%d merges=%d (x%d) | stand=%s booth=%d")
-                :format(RUNID:sub(-5), stats.hits, firesPerSec, stats.broken, stats.brokenPerSec,
-                        tostring(stats.coinsGained), #rescan(true), stats.petsLocked,
-                        stats.petTargets, stats.merges, stats.merged,
-                        stationState, boothSlots()))
+
+            -- публикуем наружу: getgenv() не общий, а атрибуты видят все чанки и UI
+            pcall(function()
+                workspace:SetAttribute("SquishyBroken", stats.broken)
+                workspace:SetAttribute("SquishyRate", math.floor((stats.brokenPerSec or 0) * 10) / 10)
+                workspace:SetAttribute("SquishyCoins", stats.coinsGained or 0)
+                workspace:SetAttribute("SquishyStand", stationState)
+                workspace:SetAttribute("SquishyBooth", boothSlots())
+                workspace:SetAttribute("SquishyPets", stats.petTargets)
+            end)
+
+            if ticks % 10 == 0 then
+                log(("#%s hits=%d (%.0f/s) broken=%d (%.1f/s) coins+%s | brk=%d pets=%d targets=%d merges=%d (x%d) | stand=%s booth=%d")
+                    :format(RUNID:sub(-5), stats.hits, firesPerSec, stats.broken, stats.brokenPerSec,
+                            tostring(stats.coinsGained), #rescan(true), stats.petsLocked,
+                            stats.petTargets, stats.merges, stats.merged,
+                            stationState, boothSlots()))
+            end
         end
     end)
 end
@@ -612,3 +588,161 @@ start()
 log("up — breakables=" .. tostring(cfg.breakables)
     .. " pets=" .. tostring(cfg.petSpeed) .. "/spread=" .. tostring(cfg.petSpread)
     .. " craft=" .. tostring(cfg.craft))
+]=]
+
+local old = LP:FindFirstChild("SquishyFarmUI")
+if old then old:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "SquishyFarmUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+do
+    local ok, hui = pcall(function() return gethui and gethui() end)
+    gui.Parent = (ok and typeof(hui) == "Instance") and hui or LP:WaitForChild("PlayerGui")
+end
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 240, 0, 196)
+frame.Position = UDim2.new(0, 24, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = frame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(60, 60, 70)
+stroke.Transparency = 0.3
+stroke.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 28)
+title.Position = UDim2.new(0, 12, 0, 6)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextColor3 = Color3.fromRGB(240, 240, 245)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "Squishy Farm"
+title.Parent = frame
+
+local dot = Instance.new("Frame")
+dot.Size = UDim2.new(0, 8, 0, 8)
+dot.Position = UDim2.new(1, -22, 0, 16)
+dot.BackgroundColor3 = Color3.fromRGB(120, 120, 130)
+dot.BorderSizePixel = 0
+dot.Parent = frame
+local dotCorner = Instance.new("UICorner")
+dotCorner.CornerRadius = UDim.new(1, 0)
+dotCorner.Parent = dot
+
+local function mkButton(name, text, color, y)
+    local b = Instance.new("TextButton")
+    b.Name = name
+    b.Size = UDim2.new(1, -24, 0, 34)
+    b.Position = UDim2.new(0, 12, 0, y)
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 14
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.Text = text
+    b.Parent = frame
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 8)
+    c.Parent = b
+    return b
+end
+
+local startBtn = mkButton("Start", "ВКЛЮЧИТЬ", Color3.fromRGB(38, 148, 84), 40)
+local stopBtn = mkButton("Stop", "ВЫКЛЮЧИТЬ", Color3.fromRGB(176, 48, 48), 80)
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -24, 0, 66)
+status.Position = UDim2.new(0, 12, 0, 122)
+status.BackgroundTransparency = 1
+status.Font = Enum.Font.Code
+status.TextSize = 12
+status.TextColor3 = Color3.fromRGB(190, 190, 200)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextYAlignment = Enum.TextYAlignment.Top
+status.Text = "статус: —"
+status.Parent = frame
+
+local function running()
+    local v = workspace:GetAttribute("SquishyRunId")
+    return v ~= nil and v ~= "stopped"
+end
+
+local function numAttr(name)
+    local v = workspace:GetAttribute(name)
+    if type(v) == "number" then return v end
+    return nil
+end
+
+local function refresh()
+    local on = running()
+    dot.BackgroundColor3 = on and Color3.fromRGB(60, 210, 120) or Color3.fromRGB(120, 120, 130)
+    if on then
+        local run = tostring(workspace:GetAttribute("SquishyRunId") or "")
+        status.Text = string.format(
+            "работает  #%s\nсломано %d  (%.1f/с)\nмонет +%s\nстойка %s • %d слотов\nпетов на цели %d",
+            run:sub(-5), numAttr("SquishyBroken") or 0, numAttr("SquishyRate") or 0,
+            tostring(numAttr("SquishyCoins") or 0),
+            tostring(workspace:GetAttribute("SquishyStand") or "?"),
+            numAttr("SquishyBooth") or 0, numAttr("SquishyPets") or 0)
+        status.TextColor3 = Color3.fromRGB(190, 190, 200)
+    else
+        status.Text = "остановлен\n\nзапусти — и он станет\nв зону брейкаблов"
+        status.TextColor3 = Color3.fromRGB(140, 140, 150)
+    end
+end
+
+local function startFarm()
+    local fn, err = loadstring(FARM_SRC)
+    if not fn then return false, err end
+    local ok, runErr = pcall(fn)
+    if not ok then return false, runErr end
+    return true
+end
+
+startBtn.MouseButton1Click:Connect(function()
+    if running() then
+        status.Text = "уже работает"
+        return
+    end
+    local ok, err = startFarm()
+    if not ok then
+        status.Text = "ошибка запуска:\n" .. tostring(err)
+        return
+    end
+    task.wait(0.4)
+    refresh()
+end)
+
+stopBtn.MouseButton1Click:Connect(function()
+    workspace:SetAttribute("SquishyRunId", "stopped")
+    local G = getgenv and getgenv() or _G
+    if G.SquishyFarm and type(G.SquishyFarm.stop) == "function" then
+        pcall(G.SquishyFarm.stop)
+    end
+    task.wait(0.3)
+    refresh()
+end)
+
+local acc = 0
+RunService.Heartbeat:Connect(function(dt)
+    if not gui.Parent then return end
+    acc = acc + dt
+    if acc < 0.5 then return end
+    acc = 0
+    pcall(refresh)
+end)
+
+refresh()
+print("[SquishyUI] панель открыта — ВКЛЮЧИТЬ поднимает фарм, ВЫКЛЮЧИТЬ гасит")
